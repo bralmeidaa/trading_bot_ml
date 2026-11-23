@@ -350,7 +350,10 @@ A evidência é o R **do que opera ao vivo** no sombra (executado ou não): as
 aprovações do juiz, mais os vetos enquanto os vetos estão desligados.
 Propostas do mesmo caçador na mesma direção dentro de `HUNTER_CLUSTER_MIN`
 (60) minutos contam como **um** evento, com o R médio delas: uma cascata em 5
-pares é uma aposta só. `warming` (< 30 eventos fechados): caçador semeado
+pares é uma aposta só. E o livro executa **uma posição por evento**
+(`one_trade_per_event`): o resto da cascata vai só para o sombra com
+`[not executed: one position per event ...]`, para o dinheiro seguir a
+mesma conta do torneio. `warming` (< 30 eventos fechados): caçador semeado
 opera a `HUNTER_EXPLORE_SCALE` salvo se o replay deu NO-GO; variante do
 estudante, zero. `active` fica limitado a `HUNTER_EXPLORE_SCALE`
 (`capped=true`) até `HUNTER_FULL_RISK_EVENTS` (60) eventos ou
@@ -360,7 +363,8 @@ comparação.
 
 Vetos do juiz (`HUNTER_JUDGE_VETO`): `auto` (padrão) ignora os vetos (executa
 com meio tamanho, grava `vetoed` com o prefixo `[veto ignored: ...]`) até
-haver ≥ 20 vetadas fechadas com R médio < 0 e valor do juiz > 0; recalculado
+haver ≥ 20 vetadas fechadas com R médio < 0 e valor do juiz ≥ 0,05R por
+proposta julgada (`veto_min_value_add_r`); recalculado
 na virada do dia, com email a cada mudança. `on` obedece sempre, `off`
 nunca. Falha do juiz (erro do LLM ou veredito faltando) é gravada como
 `failed`, nunca executa e não entra na precisão do veto.

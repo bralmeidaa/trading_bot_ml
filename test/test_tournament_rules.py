@@ -8,7 +8,7 @@ from backend.allocator.thompson import AllocatorConfig, allocate, cluster_events
 from backend.hunters.engine import HunterConfig, HunterEngine
 from backend.hunters.judge import run_judge
 
-from test_hunters import FakeBarsExchange, FixedHunter, NOW, _cand, _llm_submitting
+from test_hunters import FakeBarsExchange, FixedHunter, NOW, _approve_all, _cand, _llm_submitting
 
 MIN = 60_000
 DAY = 86_400_000
@@ -135,7 +135,56 @@ class TestJudgeVetoModes:
         eng.refresh_allocation()
         assert not eng.vetoes_enabled and any("vetoes DISABLED" in b for b in sent)
 
+    def test_vetoes_stay_off_on_noise_value_add(self):
+        # vetoed lose (-1R) but so does everything taken: value-add ~ 0
+        eng = _engine()
+        eng._closed_shadow = ([_row(i * 120, -1.0, hunter="live_a", decision="vetoed") for i in range(20)]
+                              + [_row(i * 120 + 30, -1.0, hunter="live_a") for i in range(20)])
+        eng.refresh_allocation(notify=False)
+        assert not eng.vetoes_enabled
+
     def test_run_judge_marks_missing_verdict_failed(self):
         a = _cand()
         v, _ = run_judge(_llm_submitting([]), [a], {})
         assert v[a.id] == ("failed", "no verdict returned by judge")
+
+
+def _cascade_engine(**cfg):
+    syms = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+    config = HunterConfig(universe=syms, alloc_explore_scale=1.0, judge_veto="on", **cfg)
+    eng = HunterEngine(config, FakeBarsExchange(), _llm_submitting(),
+                       hunters=[FixedHunter("live_a", syms)])
+    eng.llm_client.chat_with_tools = _approve_all
+    return eng
+
+
+class TestOnePositionPerEvent:
+    def test_cascade_executes_once_rest_is_shadow(self):
+        eng = _cascade_engine()
+        s = eng.scan_once(now_ms=NOW)
+        assert s["executed"] == 1 and s["gated"] == 2 and len(eng.broker.open_trades) == 1
+        skipped = [r for r in eng.shadow.open_rows.values() if not r["live_trade_id"]]
+        assert len(skipped) == 2
+        assert all("one position per event" in r["decision_reason"] for r in skipped)
+
+    def test_new_event_after_window_trades_again(self):
+        eng = _cascade_engine(candidate_cooldown_sec=0, max_open_positions=4)
+        eng.scan_once(now_ms=NOW)
+        eng.broker.open_trades.clear()                  # free the symbols
+        eng.shadow.open_rows.clear()
+        assert eng.scan_once(now_ms=NOW + 30 * MIN)["executed"] == 0   # same event
+        eng.shadow.open_rows.clear()
+        assert eng.scan_once(now_ms=NOW + 61 * MIN)["executed"] == 1   # new event
+
+    def test_can_be_disabled(self):
+        eng = _cascade_engine(one_trade_per_event=False)
+        assert eng.scan_once(now_ms=NOW)["executed"] == 2          # net-exposure cap, not the event rule
+
+    def test_restart_remembers_the_traded_event(self):
+        eng = _cascade_engine(candidate_cooldown_sec=0)
+        eng.scan_once(now_ms=NOW)
+        rows = list(eng.shadow.open_rows.values())
+        fresh = _cascade_engine(candidate_cooldown_sec=0)
+        fresh.shadow.restore(rows)
+        fresh._restore_events()
+        assert fresh._events[("live_a", 1)][1] is True

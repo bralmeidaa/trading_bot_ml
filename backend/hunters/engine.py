@@ -83,10 +83,15 @@ class HunterConfig:
     alloc_cluster_min: int = 60             # same hunter+direction within 60 min = one event
     alloc_full_risk_events: int = 60
     alloc_full_risk_days: float = 14.0
+    # Execute at most ONE position per event (same window as the evidence):
+    # the rest of a cascade is shadow-only, so dollars track what the
+    # tournament counts instead of stacking correlated losers.
+    one_trade_per_event: bool = True
     # judge vetoes: "on" obey, "off" ignore (execute at half size), "auto" obey
     # only once the record shows they help (see _veto_record_helps)
     judge_veto: str = "auto"
     veto_min_n: int = 20
+    veto_min_value_add: float = 0.05        # R per judged candidate; > 0 alone is noise
 
 
 @dataclass
@@ -129,6 +134,8 @@ class HunterEngine:
         self.lessons: List[str] = []                   # student lessons for the judge prompt
         self._closed_shadow: List[dict] = []           # in-memory evidence when there's no repo
         self.vetoes_enabled = config.judge_veto == "on"
+        # (hunter, direction) -> [event start ms, a position was executed]
+        self._events: Dict[tuple, list] = {}
 
     # ── read helpers ─────────────────────────────────────────────────────
     @property
@@ -151,6 +158,7 @@ class HunterEngine:
                 self.shadow.restore(self.shadow_repo.get_open())
             except Exception as exc:
                 logger.error(f"hunter restore (shadow) failed: {exc}")
+        self._restore_events()
         self._daily_start_equity = self.broker.equity
         self.refresh_allocation(notify=False)
         return n
@@ -191,13 +199,37 @@ class HunterEngine:
                        "span_days": (max(ts) - min(ts)) / 86_400_000 if ts else 0.0}
         return events, info
 
+    # ── one position per event ───────────────────────────────────────────
+    def _event_for(self, c: Candidate, now_ms: int) -> list:
+        """The open event of this hunter+direction, or a new one when the last
+        started more than alloc_cluster_min ago (same rule as cluster_events)."""
+        key = (c.hunter, c.direction)
+        ev = self._events.get(key)
+        if ev is None or now_ms - ev[0] > self.config.alloc_cluster_min * 60 * 1000:
+            ev = self._events[key] = [now_ms, False]
+        return ev
+
+    def _restore_events(self):
+        """After a restart, open shadow rows rebuild the current events (an
+        executed row marks its event as already traded)."""
+        for r in sorted(self.shadow.open_rows.values(), key=lambda r: r.get("created_at") or 0):
+            if r.get("created_at") is None or r.get("decision") not in TAKEN + ("vetoed",):
+                continue
+            key = (r["hunter"], r.get("direction"))
+            ev = self._events.get(key)
+            if ev is None or r["created_at"] - ev[0] > self.config.alloc_cluster_min * 60 * 1000:
+                ev = self._events[key] = [r["created_at"], False]
+            ev[1] = ev[1] or bool(r.get("live_trade_id"))
+
     def _veto_record_helps(self, rows: List[dict]) -> bool:
         """Vetoes earn back their authority with >= veto_min_n closed vetoed
-        candidates that lost on average AND a positive judge value-add."""
+        candidates that lost on average AND a judge value-add of at least
+        veto_min_value_add R (a value-add of +0.0015R is noise, not skill)."""
         judge = shadow_stats(rows)["judge"]
         vetoed = judge["vetoed"]
         return (vetoed["n"] >= self.config.veto_min_n and vetoed["mean_r"] is not None
-                and vetoed["mean_r"] < 0 and (judge["value_add_r"] or 0) > 0)
+                and vetoed["mean_r"] < 0
+                and (judge["value_add_r"] or 0) >= self.config.veto_min_value_add)
 
     def _refresh_vetoes(self, rows: List[dict]) -> Optional[str]:
         mode = self.config.judge_veto
@@ -397,10 +429,15 @@ class HunterEngine:
             if decision in TAKEN or vetoed_ignored:
                 scale = scales.get(c.hunter, 0.0)
                 payload = self._sized_payload(c, scale * (1.0 if decision == "approved" else 0.5))
+                event = self._event_for(c, now_ms)
                 if scale <= 0:
                     st = self.allocation.get(c.hunter, {}).get("status", "unallocated")
                     rationale = f"[not executed: no tournament capital ({st})] {rationale}"
                     summary["unfunded"] += 1
+                elif self.config.one_trade_per_event and event[1]:
+                    rationale = (f"[not executed: one position per event — {c.hunter} "
+                                 f"{c.side} already traded this event] {rationale}")
+                    summary["gated"] += 1
                 elif (reason := block or self._gate(c, payload)):   # earlier fills change exposure
                     rationale = f"[not executed: {reason}] {rationale}"
                     summary["gated"] += 1
@@ -411,6 +448,7 @@ class HunterEngine:
                             f"[{c.hunter}] {c.rationale} | judge: {rationale}",
                             stop_pct=c.stop_pct, target_pct=c.target_pct)
                         trade_id = trade.id
+                        event[1] = True
                         summary["executed"] += 1
                         self.state.executed_today += 1
                     except Exception as exc:

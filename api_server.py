@@ -510,6 +510,8 @@ async def get_tournament():
         "rules": {"min_events": cfg.alloc_min_trades, "explore_scale": cfg.alloc_explore_scale,
                   "demote_below_p_positive": cfg.alloc_demote_below,
                   "event_window_min": cfg.alloc_cluster_min,
+                  "one_trade_per_event": cfg.one_trade_per_event,
+                  "veto_min_value_add_r": cfg.veto_min_value_add,
                   "full_risk_after": {"events": cfg.alloc_full_risk_events,
                                       "or_days": cfg.alloc_full_risk_days,
                                       "until_then_max_scale": cfg.alloc_explore_scale},
