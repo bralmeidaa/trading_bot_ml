@@ -452,6 +452,22 @@ class TestStudent:
         assert out["retired_variants"] and var_repo.list()[0]["status"] == "retired"
         assert sent and "retired 1 variant" in sent[0]
 
+    def test_run_summaries_survive_restart(self, repos, tmp_path):
+        shadow_repo, var_repo, les_repo = repos
+        path = str(tmp_path / "student_last.json")
+        st = Student(None, shadow_repo, var_repo, les_repo, replay_fn=fake_replay([]),
+                     state_path=path)
+        out = st.daily()
+        again = Student(None, shadow_repo, var_repo, les_repo, state_path=path)
+        assert again.last_daily == out and again.last_weekly is None
+
+    def test_corrupt_state_file_is_ignored(self, repos, tmp_path):
+        shadow_repo, var_repo, les_repo = repos
+        path = tmp_path / "student_last.json"
+        path.write_text("{not json", encoding="utf-8")
+        st = Student(None, shadow_repo, var_repo, les_repo, state_path=str(path))
+        assert st.last_daily is None and st.last_weekly is None
+
     def test_verify_lesson_counts_only_matching(self):
         trades = [{"hunter": "a", "direction": 1, "r": -0.5, "context": {"hour": 2}}] * 31 + \
                  [{"hunter": "b", "direction": 1, "r": -0.5, "context": {"hour": 2}}] * 5

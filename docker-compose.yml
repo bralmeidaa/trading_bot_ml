@@ -54,6 +54,7 @@ services:
       - STUDENT_HOUR_UTC=${STUDENT_HOUR_UTC:-3}
       - KLINES_CACHE_DIR=/app/klines_cache
       - REPLAY_REPORT_PATH=/app/data/replay_last.json
+      - STUDENT_STATE_PATH=/app/data/student_last.json
       - LIQUIDATIONS_DIR=/app/liquidations_data
       - AGENT_CYCLE_INTERVAL_SEC=${AGENT_CYCLE_INTERVAL_SEC:-1800}
       # Outside business hours, LLM decision cycles slow down (token-cost

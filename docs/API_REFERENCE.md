@@ -383,6 +383,7 @@ lições (`active` / `retired`) e o resumo das últimas execuções. `weekly`
 chama o LLM e valida as hipóteses no segmento de teste do replay (pode levar
 dezenas de minutos); `daily` aposenta variantes/lições sem suporte e
 recalcula o torneio. Agendado: `STUDENT_HOUR_UTC` (03), semanal no domingo.
+`last_daily`/`last_weekly` ficam em `STUDENT_STATE_PATH` e sobrevivem a deploys.
 
 ---
 

@@ -483,7 +483,9 @@ def _get_student():
         init_db()
         student_service = Student(AgentLLMClient(llm_cfg), ShadowTradeRepository(),
                                   StrategyVariantRepository(), LessonRepository(),
-                                  engine=hunter_engine, notifier=email_notice)
+                                  engine=hunter_engine, notifier=email_notice,
+                                  state_path=os.getenv("STUDENT_STATE_PATH",
+                                                       os.path.join("data", "student_last.json")))
     return student_service
 
 

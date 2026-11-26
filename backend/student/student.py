@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional
@@ -166,7 +167,8 @@ class Student:
     def __init__(self, llm_client, shadow_repo, variant_repo, lesson_repo, engine=None,
                  notifier: Optional[Callable[[str, str], None]] = None,
                  replay_fn: Optional[Callable[[List[Hunter], int, int], List[dict]]] = None,
-                 cfg: Optional[StudentConfig] = None, now_fn: Callable[[], float] = time.time):
+                 cfg: Optional[StudentConfig] = None, now_fn: Callable[[], float] = time.time,
+                 state_path: Optional[str] = None):
         self.llm_client = llm_client
         self.shadow_repo = shadow_repo
         self.variant_repo = variant_repo
@@ -178,6 +180,33 @@ class Student:
         self.now_fn = now_fn
         self.last_daily: Optional[dict] = None
         self.last_weekly: Optional[dict] = None
+        # run summaries survive redeploys (scheduling doesn't depend on them)
+        self.state_path = state_path
+        self._load_state()
+
+    def _load_state(self):
+        if not self.state_path or not os.path.exists(self.state_path):
+            return
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                state = json.load(f)
+            self.last_daily = state.get("last_daily")
+            self.last_weekly = state.get("last_weekly")
+        except Exception as exc:
+            logger.warning(f"student: could not read {self.state_path}: {exc}")
+
+    def _save_state(self):
+        if not self.state_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+            tmp = f"{self.state_path}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"last_daily": self.last_daily, "last_weekly": self.last_weekly},
+                          f, default=str)
+            os.replace(tmp, self.state_path)
+        except Exception as exc:
+            logger.warning(f"student: could not write {self.state_path}: {exc}")
 
     @staticmethod
     def _default_replay(hunters, start_ms, end_ms):
@@ -247,6 +276,7 @@ class Student:
             self.engine.refresh_allocation(notify=True)
         self.last_daily = {"at": self.now_fn(), "retired_variants": retired,
                            "retired_lessons": lessons_retired}
+        self._save_state()
         return self.last_daily
 
     # ── weekly ───────────────────────────────────────────────────────────
@@ -366,5 +396,5 @@ class Student:
                 self._notify(f"[student] {len(kept)} new lesson(s) for the judge",
                              "\n".join(l["text"] for l in kept))
         self.last_weekly = out
-        self.daily()
+        self.daily()                                   # saves both summaries
         return out
