@@ -35,3 +35,4 @@ test_run.log
 intraday_sweep.log
 orderbook_data/
 .claude/research/_obcache/
+.claude/research/_b3cache/
