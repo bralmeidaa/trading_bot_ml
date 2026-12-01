@@ -302,9 +302,15 @@ class TestCollectorEndpoints:
 
 
 class TestBacktestEndpoint:
-    def test_backtest_trigger(self, api_client):
+    def test_backtest_trigger(self, api_client, monkeypatch):
+        # TestClient runs background tasks before returning, so without this the
+        # test would wait for a real 90-day network backtest (it hung for an hour).
+        import subprocess
+        calls = []
+        monkeypatch.setattr(subprocess, "run", lambda *a, **k: calls.append(a[0]))
         data = unwrap(api_client.post("/api/backtest"))
         assert "message" in data
+        assert calls and calls[0][1].endswith("run_backtest.py")
 
     def test_backtest_results_endpoint(self, api_client):
         # Returns {success, data} whether or not results exist
