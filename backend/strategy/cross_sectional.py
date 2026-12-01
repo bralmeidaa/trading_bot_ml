@@ -74,6 +74,75 @@ def vol_target_scale(port: pd.Series, target_vol: float, lookback: int = 30,
     return (target_vol / rv).clip(0.0, max_lev).replace([np.inf, -np.inf], 0.0).fillna(0.0)
 
 
+def rebalance_schedule(close: pd.DataFrame, lookback: int, rebalance: int, k: int,
+                       mode: str = "momentum", btc_filter: bool = True,
+                       volume: pd.DataFrame = None, max_universe: int = 15,
+                       regime_override: pd.Series | None = None,
+                       extra_signal: pd.DataFrame | None = None,
+                       extra_weight: float = 0.0) -> pd.DataFrame:
+    """Target weights decided at each rebalance bar (rows = those bars' index
+    values, from bar `lookback` every `rebalance` bars). The decision at bar t
+    uses only data up to and including bar t's close."""
+    n = len(close)
+    sig = momentum_signal(close, lookback, mode)
+    if extra_signal is not None and extra_weight:
+        sig = sig + extra_weight * extra_signal.reindex_like(sig).fillna(0.0)
+    qvol = (close * volume).rolling(30, min_periods=5).mean() if volume is not None else None
+    if regime_override is not None:
+        regime_on = regime_override.reindex(close.index).fillna(False).astype(bool)
+    else:
+        regime_on = btc_regime(close, lookback) if btc_filter else pd.Series(True, index=close.index)
+    rows, idx = [], []
+    for t in range(lookback, n, rebalance):
+        if regime_on.iloc[t]:
+            liq = qvol.iloc[t] if qvol is not None else None
+            new_w = target_weights(sig.iloc[t], k, liq, max_universe)
+        else:
+            new_w = pd.Series(0.0, index=close.columns)
+        rows.append(new_w.to_numpy(dtype=float))
+        idx.append(close.index[t])
+    return pd.DataFrame(rows, index=idx, columns=close.columns)
+
+
+def simulate_holdings(close: pd.DataFrame, schedule: pd.DataFrame,
+                      cost: float = DEFAULT_COST_PER_SIDE) -> pd.Series:
+    """
+    Independent real-account ledger for the same decisions: at each rebalance
+    bar the book trades to `w × equity / close` UNITS at that close (cost on the
+    traded notional), then holds those units untouched until the next
+    rebalance — weights drift with prices, shorts are negative units, and
+    equity = cash + Σ units × price. A missing price is carried at the last
+    known one (a symbol without any price is never traded).
+
+    Returns per-bar equity returns on the same index as `close`. Compare with
+    simulate(), whose constant-weight convention re-weights for free every bar.
+    """
+    px = close.ffill()
+    cols = close.columns
+    sched = schedule.reindex(columns=cols).fillna(0.0)
+    sched_rows = {ts: sched.loc[ts].to_numpy(dtype=float) for ts in sched.index}
+    units = np.zeros(len(cols))
+    cash, prev_eq = 1.0, 1.0
+    out = np.zeros(len(close))
+    P = px.to_numpy(dtype=float)
+    for i, ts in enumerate(close.index):
+        p = np.nan_to_num(P[i], nan=0.0)
+        eq = cash + float(units @ p)
+        w = sched_rows.get(ts)
+        if w is not None:
+            w = np.where(p > 0, w, 0.0)
+            held_no_price = (p <= 0) & (units != 0)
+            target = np.where(p > 0, w * eq / np.where(p > 0, p, 1.0), 0.0)
+            target[held_no_price] = units[held_no_price]
+            trade = target - units
+            cash -= float(trade @ p) + float(np.abs(trade) @ p) * cost
+            units = target
+            eq = cash + float(units @ p)
+        out[i] = eq / prev_eq - 1.0 if prev_eq != 0 else 0.0
+        prev_eq = eq
+    return pd.Series(out, index=close.index)
+
+
 def simulate(close: pd.DataFrame, lookback: int, rebalance: int, k: int,
              mode: str = "momentum", btc_filter: bool = True,
              cost: float = DEFAULT_COST_PER_SIDE, volume: pd.DataFrame = None,
@@ -111,29 +180,16 @@ def simulate(close: pd.DataFrame, lookback: int, rebalance: int, k: int,
     if m < 2 * k + 1 or n < lookback + rebalance + 5:
         return pd.Series(dtype=float)
 
-    sig = momentum_signal(close, lookback, mode)
-    if extra_signal is not None and extra_weight:
-        sig = sig + extra_weight * extra_signal.reindex_like(sig).fillna(0.0)
-    qvol = (close * volume).rolling(30, min_periods=5).mean() if volume is not None else None
-    if regime_override is not None:
-        regime_on = regime_override.reindex(close.index).fillna(False).astype(bool)
-    else:
-        regime_on = btc_regime(close, lookback) if btc_filter else pd.Series(True, index=close.index)
+    sched = rebalance_schedule(close, lookback, rebalance, k, mode, btc_filter, volume,
+                               max_universe, regime_override, extra_signal, extra_weight)
+    weights = sched.reindex(close.index).ffill().fillna(0.0)
+    turnover = sched.diff().abs().sum(axis=1)
+    turnover.iloc[0] = sched.iloc[0].abs().sum()
+    turnover = turnover.reindex(close.index).fillna(0.0)
 
-    weights = pd.DataFrame(0.0, index=close.index, columns=close.columns)
-    cur_w = pd.Series(0.0, index=close.columns)
-    turnover = pd.Series(0.0, index=close.index)
-
-    for t in range(lookback, n, rebalance):
-        if regime_on.iloc[t]:
-            liq = qvol.iloc[t] if qvol is not None else None
-            new_w = target_weights(sig.iloc[t], k, liq, max_universe)
-        else:
-            new_w = pd.Series(0.0, index=close.columns)
-        turnover.iloc[t] = (new_w - cur_w).abs().sum()
-        cur_w = new_w
-        weights.iloc[t:min(t + rebalance, n)] = new_w.values
-
+    # Constant-weight convention: between rebalances the book is treated as if
+    # it were reset to the target weights every bar (free daily re-weighting).
+    # simulate_holdings() below is the real-account check (units drift).
     port = (weights.shift(1).fillna(0.0) * rets).sum(axis=1)
     port = port - turnover * cost
     if not target_vol:

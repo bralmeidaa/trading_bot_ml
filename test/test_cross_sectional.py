@@ -204,3 +204,49 @@ class TestWalkForward:
         assert agg is not None
         assert agg["n_folds"] >= 1
         assert "sharpe" in agg and "pos_folds" in agg
+
+
+class TestHoldingsLedger:
+    """simulate_holdings: the real-account check of simulate()'s constant-weight ledger."""
+
+    def _two_assets(self, a, b):
+        idx = np.arange(len(a)) * 86400000
+        return pd.DataFrame({"A": a, "B": b}, index=idx)
+
+    def test_matches_simulate_when_prices_do_not_drift(self):
+        """Prices move only on the bar after a rebalance → no drift, both ledgers agree."""
+        from backend.strategy.cross_sectional import simulate_holdings
+        close = self._two_assets([100, 110, 110, 110], [100, 90, 90, 90])
+        sched = pd.DataFrame({"A": [0.5], "B": [-0.5]}, index=[close.index[0]])
+        b = simulate_holdings(close, sched, cost=0.0)
+        assert (1 + b).prod() - 1 == pytest.approx(0.5 * 0.10 + 0.5 * 0.10)
+
+    def test_held_units_drift_differs_from_constant_weight(self):
+        from backend.strategy.cross_sectional import simulate_holdings
+        close = self._two_assets([100, 110, 121], [100, 100, 100])
+        sched = pd.DataFrame({"A": [0.5], "B": [-0.5]}, index=[close.index[0]])
+        eq = (1 + simulate_holdings(close, sched, cost=0.0)).prod()
+        assert eq == pytest.approx(1.0 + 0.5 * 0.21)              # 0.005 units × +21
+        assert eq != pytest.approx(1.05 * 1.05)                    # constant weight would say this
+
+    def test_cost_on_traded_notional_and_flat_exit(self):
+        from backend.strategy.cross_sectional import simulate_holdings
+        close = self._two_assets([100, 100, 100], [100, 100, 100])
+        sched = pd.DataFrame({"A": [0.5, 0.0], "B": [-0.5, 0.0]}, index=[close.index[0], close.index[2]])
+        eq = (1 + simulate_holdings(close, sched, cost=0.001)).prod()
+        assert eq == pytest.approx(1 - 0.001 - 0.001)              # in and out, gross 1 each way
+
+    def test_delisted_symbol_carried_at_last_price(self):
+        from backend.strategy.cross_sectional import simulate_holdings
+        close = self._two_assets([100, 50, np.nan, np.nan], [100, 100, 100, 100])
+        sched = pd.DataFrame({"A": [-0.5, 0.0], "B": [0.5, 0.0]}, index=[close.index[0], close.index[2]])
+        eq = (1 + simulate_holdings(close, sched, cost=0.0)).prod()
+        assert eq == pytest.approx(1.0 + 0.5 * 0.5)                # short closed at the last price (50)
+
+    def test_schedule_reproduces_simulate(self):
+        from backend.strategy.cross_sectional import rebalance_schedule
+        close, vol = _trending_panel()
+        sched = rebalance_schedule(close, 10, 5, 2, volume=vol)
+        assert list(sched.index) == list(close.index[10::5])
+        assert np.allclose(sched.abs().sum(axis=1), 2.0)          # always invested (no BTC column)
+        assert np.allclose(sched.sum(axis=1), 0.0)

@@ -68,26 +68,47 @@ class TestComputeWeights:
 
 
 class TestMarkToMarket:
-    def test_no_change_first_mark(self):
-        eng = _engine()
-        eng.state.weights = {"C6": 0.5, "C0": -0.5}
-        r = eng.mark_to_market({"C6": 100, "C0": 100})
-        assert r == 0.0 and eng.state.equity == 1000.0   # first mark sets baseline
+    """Units ledger: a rebalance buys/sells UNITS; marks revalue them."""
 
-    def test_long_gain_short_flat(self):
-        eng = _engine()
-        eng.state.weights = {"C6": 0.5, "C0": -0.5}
-        eng.mark_to_market({"C6": 100, "C0": 100})       # baseline
+    def test_rebalance_then_mark_long_gain_short_flat(self):
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100})
+        assert eng.state.units == {"C6": pytest.approx(5.0), "C0": pytest.approx(-5.0)}
         r = eng.mark_to_market({"C6": 110, "C0": 100})   # long +10%, short flat
-        assert r == pytest.approx(0.05)                  # 0.5*0.10
+        assert r == pytest.approx(0.05)
         assert eng.state.equity == pytest.approx(1050.0)
 
     def test_market_neutral_cancels(self):
-        eng = _engine()
-        eng.state.weights = {"C6": 0.5, "C0": -0.5}
-        eng.mark_to_market({"C6": 100, "C0": 100})
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100})
         r = eng.mark_to_market({"C6": 110, "C0": 110})   # both +10% → neutral nets 0
         assert r == pytest.approx(0.0, abs=1e-12)
+
+    def test_positions_drift_like_a_held_book(self):
+        """Two +10% marks on the long: a held position makes +105 (5 units ×
+        21), not the constant-weight 1000·1.05² − 1000 = +102.5."""
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100})
+        eng.mark_to_market({"C6": 110, "C0": 100})
+        eng.mark_to_market({"C6": 121, "C0": 100})
+        assert eng.state.equity == pytest.approx(1105.0)
+        assert eng.current_weights()["C6"] == pytest.approx(605 / 1105)
+
+    def test_short_loses_when_price_rises(self):
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C0": -0.5}), {"C0": 100})
+        eng.mark_to_market({"C0": 150})
+        assert eng.state.equity == pytest.approx(1000 - 5 * 50)
+
+    def test_missing_price_keeps_pnl(self):
+        """Regression (2026-12 audit): a failed price fetch used to drop that
+        symbol's P&L for the interval. Now it is carried at its last price and
+        the whole move is booked on the next good mark."""
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100})
+        eng.mark_to_market({"C0": 100})                 # C6 fetch failed
+        eng.mark_to_market({"C6": 120, "C0": 100})
+        assert eng.state.equity == pytest.approx(1100.0)
 
 
 class TestRebalanceCost:
@@ -95,19 +116,69 @@ class TestRebalanceCost:
         eng = _engine(cost_per_side=0.001)
         w = pd.Series({"C6": 0.5, "C5": 0.5, "C0": -0.5, "C1": -0.5})
         eq0 = eng.state.equity
-        legs = eng.apply_rebalance(w)
-        # turnover = sum|new-old| = 2.0 (from flat) → cost = 2.0*0.001
+        legs = eng.apply_rebalance(w, {s: 100.0 for s in w.index})
+        # traded notional = 2.0 × equity (from flat) → cost = 2.0*0.001
         assert eng.state.equity == pytest.approx(eq0 * (1 - 2.0 * 0.001))
         assert len(legs) == 4
         assert eng.state.rebalances == 1
 
     def test_no_turnover_no_cost(self):
-        eng = _engine()
+        eng = _engine(cost_per_side=0.001)
         w = pd.Series({"C6": 0.5, "C5": 0.5, "C0": -0.5, "C1": -0.5})
-        eng.apply_rebalance(w)
+        px = {s: 100.0 for s in w.index}
+        eng.apply_rebalance(w, px)
         eq = eng.state.equity
-        eng.apply_rebalance(w)   # same weights → zero turnover
-        assert eng.state.equity == pytest.approx(eq)
+        legs = eng.apply_rebalance(w, px)
+        # same prices: only the tiny re-sizing to the cost-shrunk equity trades
+        assert sum(l["notional"] for l in legs) == pytest.approx(2.0 * 1000 * 0.002, rel=1e-6)
+        assert eng.state.equity == pytest.approx(eq - 4.0 * 0.001, rel=1e-12)
+
+    def test_flat_weights_close_everything(self):
+        eng = _engine(cost_per_side=0.0)
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100})
+        eng.apply_rebalance(pd.Series(0.0, index=["C6", "C0"]), {"C6": 120, "C0": 90})
+        assert eng.state.units == {}
+        assert eng.state.cash == pytest.approx(1000 + 5 * 20 + 5 * 10)
+        assert eng.state.equity == pytest.approx(eng.state.cash)
+
+
+class TestSchedule:
+    def test_first_run_is_due(self):
+        assert _engine().rebalance_due(10 * 86_400_000)
+
+    def test_due_after_rebalance_days_utc_dates(self):
+        eng = _engine()
+        day = 86_400_000
+        eng.apply_rebalance(pd.Series({"C6": 0.5}), {"C6": 100}, now_ms=100 * day + 15 * 3_600_000)
+        assert not eng.rebalance_due(111 * day + 23 * 3_600_000)   # 11 dates later
+        assert eng.rebalance_due(112 * day + 60_000)               # 12th date, just after 00:00
+
+
+class TestPersistence:
+    def test_restart_continues_the_same_account(self, tmp_path):
+        path = str(tmp_path / "portfolio_state.json")
+        eng = _engine(cost_per_side=0.0)
+        eng.state_path = path
+        eng.apply_rebalance(pd.Series({"C6": 0.5, "C0": -0.5}), {"C6": 100, "C0": 100}, now_ms=86_400_000)
+        eng.mark_to_market({"C6": 110, "C0": 100})
+        eng.save_state()
+        fresh = _engine(cost_per_side=0.0)
+        fresh.state_path = path
+        assert fresh.restore()
+        assert fresh.state.equity == pytest.approx(1050.0)
+        assert fresh.state.units == eng.state.units
+        assert fresh.state.last_rebalance_ms == 86_400_000
+        assert not fresh.rebalance_due(2 * 86_400_000)            # no re-trade on restart
+        fresh.mark_to_market({"C6": 120, "C0": 100})
+        assert fresh.state.equity == pytest.approx(1100.0)
+
+    def test_corrupt_state_starts_fresh(self, tmp_path):
+        path = tmp_path / "portfolio_state.json"
+        path.write_text("{not json")
+        eng = _engine()
+        eng.state_path = str(path)
+        assert not eng.restore()
+        assert eng.state.equity == 1000.0
 
 
 class TestConfigSanity:
@@ -135,9 +206,9 @@ class TestApiCompat:
     def test_pnl_and_positions(self):
         eng = _engine()
         w = pd.Series({"C6": 0.5, "C5": 0.5, "C0": -0.5, "C1": -0.5})
-        eng.apply_rebalance(w)
+        eng.apply_rebalance(w, {s: 100.0 for s in w.index})
         eng.state.equity = 1100.0
         assert eng.total_pnl == pytest.approx(100.0)
         pos = eng.positions()
         assert len(pos) == 4
-        assert all("side" in p and "notional" in p for p in pos)
+        assert all("side" in p and "notional" in p and "units" in p for p in pos)

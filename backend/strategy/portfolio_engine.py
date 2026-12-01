@@ -3,24 +3,40 @@ Cross-sectional momentum portfolio engine (Phase 3 — paper trading).
 
 Fully automated daily portfolio: ranks the universe by relative momentum,
 holds a market-neutral basket (long top-k / short bottom-k), rebalances every
-`rebalance_days`, marks-to-market between rebalances, persists trades/equity,
-and trips a kill-switch on drawdown.
+`rebalance_days`, marks-to-market between rebalances, persists its state and
+equity, and trips a kill-switch on drawdown.
 
 Decision logic is the VALIDATED core in backend.strategy.cross_sectional
 (docs/STRATEGY_THESIS.md). I/O (price fetch) runs off the event loop via
 asyncio.to_thread so it never stalls the API server sharing the loop.
 
-Pure methods (compute_weights, mark_to_market, apply_rebalance, killswitch_tripped)
-take data as arguments and are unit-tested without network.
+Accounting (2026-12 audit) is a real-account ledger, not a weight ledger:
+  - a rebalance trades to `weight × equity / price` UNITS (shorts negative)
+    at the current price, paying cost on the traded notional;
+  - equity = cash + Σ units × last known price, so weights drift between
+    rebalances exactly like a held position, independent of the mark cadence;
+  - a symbol whose price fetch fails keeps its last known price — its P&L is
+    picked up in full on the next successful mark, never dropped;
+  - decisions use COMPLETED daily bars only, and rebalances run on a UTC date
+    calendar (`rebalance_days` after the last one), so a restart neither
+    shifts the schedule nor re-trades the book;
+  - the whole state is saved to `state_path` (JSON, atomic) after every cycle
+    and restored on start — a redeploy continues the same paper account.
+
+Pure methods (compute_weights, mark_to_market, apply_rebalance, rebalance_due,
+killswitch_tripped, to_dict/from_dict) take data as arguments and are
+unit-tested without network.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import time
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
 
 import pandas as pd
 
@@ -29,6 +45,8 @@ from backend.strategy.cross_sectional import (
 )
 
 logger = logging.getLogger(__name__)
+
+DAY_MS = 86_400_000
 
 
 @dataclass
@@ -58,32 +76,37 @@ class PortfolioConfig:
 
 @dataclass
 class PortfolioState:
-    weights: Dict[str, float] = field(default_factory=dict)   # current target weights
+    units: Dict[str, float] = field(default_factory=dict)        # signed quantities
+    cash: float = 0.0
     last_prices: Dict[str, float] = field(default_factory=dict)
+    weights: Dict[str, float] = field(default_factory=dict)      # targets of the last rebalance
     equity: float = 0.0
     peak_equity: float = 0.0
-    total_pnl: float = 0.0
-    daily_pnl: float = 0.0
-    bars_since_rebalance: int = 10**9   # force rebalance on first cycle
     halted: bool = False
     rebalances: int = 0
+    last_rebalance_ms: Optional[int] = None
+
+
+def _utc_day(ms: int) -> int:
+    return int(ms // DAY_MS)
 
 
 class CrossSectionalPortfolioEngine:
     """Paper-trading portfolio engine. API-compatible read attributes exposed."""
 
     def __init__(self, config: PortfolioConfig, exchange=None,
-                 equity_repo=None, daily_repo=None):
+                 equity_repo=None, daily_repo=None, state_path: Optional[str] = None):
         self.config = config
-        self.state = PortfolioState(equity=config.total_capital,
+        self.state = PortfolioState(cash=config.total_capital, equity=config.total_capital,
                                     peak_equity=config.total_capital)
         self.exchange = exchange
         self.equity_repo = equity_repo
         self.daily_repo = daily_repo
+        self.state_path = state_path
         self.system_start_time = datetime.now()
         self.equity_curve: List[dict] = []
         self.trade_history: List[dict] = []   # rebalance legs as trade records
-        self._last_reset_date = datetime.now().date()
+        self._last_reset_date = datetime.now(timezone.utc).date()
         self._daily_start_equity = config.total_capital
 
     # ── API-compatible read properties ──────────────────────────────────
@@ -95,15 +118,25 @@ class CrossSectionalPortfolioEngine:
     def daily_pnl(self) -> float:
         return self.state.equity - self._daily_start_equity
 
+    def current_weights(self) -> Dict[str, float]:
+        """Live weights = units × last price / equity (they drift between rebalances)."""
+        st = self.state
+        if st.equity <= 0:
+            return {}
+        return {s: u * st.last_prices.get(s, 0.0) / st.equity for s, u in st.units.items()}
+
     def positions(self) -> List[dict]:
-        notional = self.config.total_capital
-        return [
-            {"symbol": s, "weight": round(w, 4),
-             "side": "long" if w > 0 else "short",
-             "notional": round(abs(w) * notional, 2)}
-            for s, w in sorted(self.state.weights.items(), key=lambda x: -x[1])
-            if abs(w) > 1e-9
-        ]
+        st = self.state
+        out = []
+        for s, w in sorted(self.current_weights().items(), key=lambda x: -x[1]):
+            if abs(w) <= 1e-9:
+                continue
+            out.append({"symbol": s, "weight": round(w, 4),
+                        "target_weight": round(st.weights.get(s, 0.0), 4),
+                        "side": "long" if w > 0 else "short",
+                        "units": st.units[s], "price": st.last_prices.get(s),
+                        "notional": round(abs(w) * st.equity, 2)})
+        return out
 
     # ── Pure logic (unit-tested, no I/O) ────────────────────────────────
     def compute_weights(self, close: pd.DataFrame, volume: pd.DataFrame = None) -> pd.Series:
@@ -121,40 +154,67 @@ class CrossSectionalPortfolioEngine:
         # exposure fraction. Preserves neutrality & ranking; dials DD/return.
         return target_weights(sig, c.k, liq, c.max_universe) * c.exposure
 
-    def mark_to_market(self, prices: Dict[str, float]) -> float:
-        """Update equity by the weighted return since last mark. Returns port return."""
-        st, port_ret = self.state, 0.0
-        if st.last_prices:
-            for sym, w in st.weights.items():
-                p0, p1 = st.last_prices.get(sym), prices.get(sym)
-                if p0 and p1 and p0 > 0:
-                    port_ret += w * (p1 / p0 - 1.0)
-            st.equity *= (1.0 + port_ret)
-            st.peak_equity = max(st.peak_equity, st.equity)
-        st.last_prices = dict(prices)
-        return port_ret
-
-    def apply_rebalance(self, new_weights: pd.Series) -> List[dict]:
-        """Switch to new target weights, charge turnover cost, return leg records."""
+    def _value(self) -> float:
         st = self.state
-        old = pd.Series(st.weights, dtype=float).reindex(new_weights.index).fillna(0.0)
-        turnover = (new_weights - old).abs().sum()
-        cost = turnover * self.config.cost_per_side
-        st.equity *= (1.0 - cost)
-        legs = []
+        return st.cash + sum(u * st.last_prices.get(s, 0.0) for s, u in st.units.items())
+
+    def mark_to_market(self, prices: Dict[str, float]) -> float:
+        """Revalue the held units. Symbols missing from `prices` keep their last
+        known price. Returns the return since the previous mark."""
+        st = self.state
+        before = st.equity
+        st.last_prices.update({s: float(p) for s, p in prices.items() if p and p > 0})
+        st.equity = self._value()
+        st.peak_equity = max(st.peak_equity, st.equity)
+        return st.equity / before - 1.0 if before > 0 else 0.0
+
+    def apply_rebalance(self, new_weights: pd.Series, prices: Optional[Dict[str, float]] = None,
+                        now_ms: Optional[int] = None) -> List[dict]:
+        """Trade to the new target weights at `prices` (default: last known),
+        charging cost on the traded notional. A symbol without any price is
+        not traded (a held one stays as is)."""
+        st = self.state
+        if prices:
+            st.last_prices.update({s: float(p) for s, p in prices.items() if p and p > 0})
+        equity = self._value()
+        targets: Dict[str, float] = {}
         for sym, w in new_weights.items():
-            if abs(w - old.get(sym, 0.0)) > 1e-9 and abs(w) > 1e-9:
-                legs.append({
-                    "id": f"{sym}_{int(time.time()*1000)}",
-                    "symbol": sym, "weight": round(float(w), 4),
-                    "side": "long" if w > 0 else "short",
-                    "time": datetime.now().strftime("%H:%M"),
-                    "rebalance": st.rebalances + 1,
-                })
+            if abs(w) > 1e-12:
+                p = st.last_prices.get(sym)
+                if p:
+                    targets[sym] = float(w) * equity / p
+                else:
+                    logger.warning(f"rebalance: no price for {sym}, leg skipped")
+        for sym in list(st.units):
+            if sym not in targets and not st.last_prices.get(sym):
+                targets[sym] = st.units[sym]                  # cannot trade without a price
+        legs, traded = [], 0.0
+        for sym in set(targets) | set(st.units):
+            old_u, new_u = st.units.get(sym, 0.0), targets.get(sym, 0.0)
+            du = new_u - old_u
+            if abs(du) <= 1e-15:
+                continue
+            p = st.last_prices[sym]
+            st.cash -= du * p
+            traded += abs(du) * p
+            legs.append({"id": f"{sym}_{int(time.time() * 1000)}", "symbol": sym,
+                         "units": du, "price": p, "notional": round(abs(du) * p, 2),
+                         "side": "buy" if du > 0 else "sell",
+                         "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
+                         "rebalance": st.rebalances + 1})
+        st.cash -= traded * self.config.cost_per_side
+        st.units = {s: u for s, u in targets.items() if abs(u) > 1e-15}
         st.weights = {s: float(w) for s, w in new_weights.items() if abs(w) > 1e-9}
-        st.bars_since_rebalance = 0
+        st.equity = self._value()
+        st.peak_equity = max(st.peak_equity, st.equity)
         st.rebalances += 1
+        st.last_rebalance_ms = int(now_ms if now_ms is not None else time.time() * 1000)
         return legs
+
+    def rebalance_due(self, now_ms: int) -> bool:
+        """First run, or `rebalance_days` UTC dates after the last rebalance."""
+        last = self.state.last_rebalance_ms
+        return last is None or _utc_day(now_ms) - _utc_day(last) >= self.config.rebalance_days
 
     def killswitch_tripped(self) -> bool:
         st = self.state
@@ -163,18 +223,60 @@ class CrossSectionalPortfolioEngine:
         dd = (st.peak_equity - st.equity) / st.peak_equity
         return dd >= self.config.max_drawdown_kill
 
+    # ── persistence ─────────────────────────────────────────────────────
+    def to_dict(self) -> dict:
+        return {"state": asdict(self.state), "daily_start_equity": self._daily_start_equity,
+                "last_reset_date": self._last_reset_date.isoformat(),
+                "total_capital": self.config.total_capital}
+
+    def from_dict(self, d: dict) -> None:
+        s = d["state"]
+        self.state = PortfolioState(**{k: s[k] for k in PortfolioState.__dataclass_fields__ if k in s})
+        self._daily_start_equity = d.get("daily_start_equity", self.state.equity)
+        try:
+            self._last_reset_date = datetime.fromisoformat(d["last_reset_date"]).date()
+        except Exception:
+            pass
+
+    def save_state(self) -> None:
+        if not self.state_path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
+            tmp = self.state_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.to_dict(), f)
+            os.replace(tmp, self.state_path)
+        except Exception as exc:
+            logger.warning(f"portfolio: could not save state: {exc}")
+
+    def restore(self) -> bool:
+        """Load the saved paper account, if any. True when restored."""
+        if not self.state_path or not os.path.exists(self.state_path):
+            return False
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                self.from_dict(json.load(f))
+            logger.info(f"portfolio: restored equity ${self.state.equity:.2f}, "
+                        f"{len(self.state.units)} positions, {self.state.rebalances} rebalances")
+            return True
+        except Exception as exc:
+            logger.warning(f"portfolio: state file unreadable, starting fresh: {exc}")
+            return False
+
     # ── Live loop (I/O via to_thread) ───────────────────────────────────
     async def start(self):
         logger.info(f"🚀 Cross-sectional portfolio engine starting "
                     f"({'PAPER' if self.config.paper_trading else 'LIVE'}, "
                     f"{len(self.config.universe)} symbols, rebalance every "
-                    f"{self.config.rebalance_days} bars)")
+                    f"{self.config.rebalance_days} days)")
         try:
             while not self.state.halted:
                 await self._cycle()
                 await asyncio.sleep(self.config.mark_interval_sec)
         except asyncio.CancelledError:
             logger.info("Portfolio engine cancelled")
+            self.save_state()
         except Exception as exc:
             logger.critical(f"💥 Portfolio engine error: {exc}")
 
@@ -184,35 +286,37 @@ class CrossSectionalPortfolioEngine:
         if prices:
             self.mark_to_market(prices)
             self._record_equity()
-
-        # rebalance when due
-        bars_per_day = 86400 / self.config.mark_interval_sec
-        due_cycles = self.config.rebalance_days * bars_per_day
-        if self.state.bars_since_rebalance >= due_cycles:
-            await self._do_rebalance()
-        else:
-            self.state.bars_since_rebalance += 1
-
+        now_ms = int(time.time() * 1000)
+        if self.rebalance_due(now_ms):
+            await self._do_rebalance(prices, now_ms)
         if self.killswitch_tripped():
             logger.critical(f"🛑 Kill-switch: drawdown ≥ {self.config.max_drawdown_kill:.0%}. Halting.")
             self.state.halted = True
+        self.save_state()
 
-    async def _do_rebalance(self):
+    async def _do_rebalance(self, prices: Dict[str, float], now_ms: int):
         close, volume = await asyncio.to_thread(self._fetch_panel)
         if close is None or close.empty:
             logger.warning("Rebalance skipped — no panel data")
             return
+        done = close.index.to_numpy() + DAY_MS <= now_ms        # completed daily bars only
+        close, volume = close[done], (volume[done] if volume is not None else None)
         weights = self.compute_weights(close, volume)
-        legs = self.apply_rebalance(weights)
+        legs = self.apply_rebalance(weights, prices, now_ms=now_ms)
         self.trade_history.extend(legs)
         logger.info(f"⚖️ Rebalance #{self.state.rebalances}: {len(legs)} legs, "
-                    f"equity ${self.state.equity:.2f}, positions={len(self.state.weights)}")
+                    f"equity ${self.state.equity:.2f}, positions={len(self.state.units)}")
         self._log_snapshot(weights)
 
     # ── I/O helpers ─────────────────────────────────────────────────────
     def _fetch_spot_prices(self) -> Dict[str, float]:
         if self.exchange is None:
             return {}
+        try:
+            tickers = self.exchange.fetch_tickers(self.config.universe)
+            return {s: float(t["last"]) for s, t in tickers.items() if t and t.get("last")}
+        except Exception as exc:
+            logger.warning(f"fetch_tickers failed ({exc}); falling back to one by one")
         out = {}
         for sym in self.config.universe:
             try:
@@ -242,19 +346,19 @@ class CrossSectionalPortfolioEngine:
             "equity": self.state.equity,
             "total_pnl": self.total_pnl,
             "daily_pnl": self.daily_pnl,
-            "positions": len(self.state.weights),
+            "positions": len(self.state.units),
         })
         if len(self.equity_curve) > 1000:
             self.equity_curve = self.equity_curve[-1000:]
         if self.equity_repo:
             try:
                 self.equity_repo.save(self.state.equity, self.total_pnl,
-                                      self.daily_pnl, len(self.state.weights))
+                                      self.daily_pnl, len(self.state.units))
             except Exception:
                 pass
 
     def _check_daily_reset(self):
-        today = datetime.now().date()
+        today = datetime.now(timezone.utc).date()
         if today != self._last_reset_date:
             if self.daily_repo:
                 try:

@@ -112,6 +112,34 @@ com o backtest; (c) atenção ao DD de 32% (sizing + kill-switch).
 **Status:** paper trading pronto. Próximo: rodar paper por período e confe­rir que a
 equity bate com o backtest antes de qualquer capital real.
 
+## Auditoria de contabilidade (2026-12-01)
+
+Pergunta: o GO foi validado com uma contabilidade que engana? (O PaperBroker do
+agente já tinha perdido PnL por substituir posições.) Script:
+`.claude/research/research_xs_accounting.py`.
+
+- O backtest (`simulate`) e o motor antigo usavam **pesos constantes**: entre
+  rebalances a carteira era tratada como se fosse re-ponderada de graça todo
+  bar. Novo `simulate_holdings` (conta real: unidades que derivam com o preço,
+  custo sobre o notional negociado) reproduz as mesmas decisões de forma
+  independente. Resultado (exposure 0,35, 2020-11→2026-11): **o lucro não era
+  inflado** (pesos +277,6% / unidades +306,7%; pós-escolha da config, 12/07→
+  30/11/2026: +18,2% / +18,9%; Sharpe 1,19 / 1,13), mas **o drawdown estava
+  subestimado em 3-10 pp** (−21,1% → −24,0%; pior fase −51% → −61%).
+- O motor ao vivo alimentado dia a dia bate com o ledger de unidades
+  (correlação diária 0,98).
+- Por ano (unidades, 0,35, mediana das 12 fases de rebalance): 2022 0%
+  (filtro em caixa no bear), 2023 +15%, 2024 +31%, 2025 +17%, 2026 +19%;
+  12/12 fases positivas em 2023, 2024 e 2026.
+- O regime ficou ON de 20/08 a 31/10/2026 (quando a VM antiga já tinha caído e
+  o motor estava desligado) — por isso os e-mails vistos só mostravam OFF.
+
+Bugs corrigidos no motor (`portfolio_engine.py`): (1) contabilidade de pesos →
+unidades + caixa; (2) preço que falhava num ciclo apagava o PnL daquele
+intervalo; (3) estado não era persistido — todo deploy zerava a conta e
+re-operava a carteira na hora; (4) sinal usava o candle diário ainda aberto;
+(5) calendário de rebalance por contagem de ciclos → agora por data UTC.
+
 ## Fontes
 - [Cross-Sectional Momentum in Crypto — Starkiller Capital](https://www.starkiller.capital/post/cross-sectional-momentum-in-cryptocurrency-markets)
 - [Intraday return predictability: momentum, reversal, or both — ScienceDirect](https://www.sciencedirect.com/science/article/abs/pii/S1062940822000833)

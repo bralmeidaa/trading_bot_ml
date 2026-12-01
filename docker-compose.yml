@@ -11,16 +11,18 @@ services:
       - BINANCE_API_SECRET=${BINANCE_API_SECRET:-}
       # Auto-launch on boot (set to 0 to disable). Collector accumulates order
       # book history; portfolio runs the validated daily cross-sectional engine
-      # (kept intact but OFF by default now — see AUTOSTART_AGENT below).
+      # (back ON since 2026-12-01 — the only strategy with an out-of-sample
+      # edge; its paper account now survives redeploys via PORTFOLIO_STATE_PATH).
       - AUTOSTART_COLLECTOR=${AUTOSTART_COLLECTOR:-1}
-      - AUTOSTART_PORTFOLIO=${AUTOSTART_PORTFOLIO:-0}
+      - AUTOSTART_PORTFOLIO=${AUTOSTART_PORTFOLIO:-1}
+      - PORTFOLIO_STATE_PATH=/app/data/portfolio_state.json
       - COLLECTOR_INTERVAL_SEC=${COLLECTOR_INTERVAL_SEC:-60}
       - COLLECTOR_DIR=/app/orderbook_data
-      # AI trading agent (LLM-driven via Azure AI Foundry, paper only). Now the
-      # ACTIVE autostarted paper strategy, replacing the cross-sectional engine
-      # above — which stays startable manually (POST /api/portfolio/start) for
-      # comparison. No-ops with a logged warning (never blocks boot) if the
-      # Azure credentials below are unset.
+      # AI trading agent (LLM-driven via Azure AI Foundry, paper only). PAUSED
+      # since 2026-12-01 (25 trades, -$11.5, no edge — same intraday information
+      # as the hunters, which show no signal over a full year) by
+      # AGENT_MAX_TRADES_PER_DAY=0 below: no new entries and no LLM calls, while
+      # the no-LLM exit monitor still closes what is open at its stop/target.
       - AUTOSTART_AGENT=${AUTOSTART_AGENT:-1}
       - AZURE_AI_FOUNDRY_ENDPOINT=${AZURE_AI_FOUNDRY_ENDPOINT:-}
       - AZURE_AI_FOUNDRY_API_KEY=${AZURE_AI_FOUNDRY_API_KEY:-}
@@ -69,7 +71,7 @@ services:
       # by ~11am BRT and blocking the rest of the day. Raised per explicit
       # request after 09/11 showed trade quality held up at higher
       # frequency — lower this back down if quality degrades.
-      - AGENT_MAX_TRADES_PER_DAY=${AGENT_MAX_TRADES_PER_DAY:-50}
+      - AGENT_MAX_TRADES_PER_DAY=${AGENT_MAX_TRADES_PER_DAY:-0}     # paused (see AUTOSTART_AGENT); was 50
       # v2 book: every position carries an ATR stop/target enforced by a
       # no-LLM monitor every AGENT_EXIT_CHECK_SEC. Risk per trade and net
       # directional exposure (BTC/ETH/SOL move together) are capped.

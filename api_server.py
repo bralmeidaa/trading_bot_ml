@@ -277,9 +277,11 @@ async def start_portfolio():
         exchange = await asyncio.to_thread(
             lambda: ccxt.binance({"enableRateLimit": True}))
         portfolio_engine = CrossSectionalPortfolioEngine(
-            cfg, exchange=exchange, equity_repo=eq_repo, daily_repo=daily_repo)
+            cfg, exchange=exchange, equity_repo=eq_repo, daily_repo=daily_repo,
+            state_path=os.getenv("PORTFOLIO_STATE_PATH", os.path.join("data", "portfolio_state.json")))
+        restored = await asyncio.to_thread(portfolio_engine.restore)
         portfolio_task = asyncio.create_task(portfolio_engine.start())
-        return ok({"message": "Portfolio engine started (paper)",
+        return ok({"message": "Portfolio engine started (paper)", "restored": restored,
                    "universe": len(cfg.universe), "rebalance_days": cfg.rebalance_days})
     except Exception as exc:
         raise HTTPException(500, f"Failed to start portfolio engine: {exc}")
@@ -305,10 +307,15 @@ async def get_portfolio():
         return ok({"running": False, "positions": [], "equity": 0.0,
                    "total_pnl": 0.0, "daily_pnl": 0.0, "rebalances": 0, "halted": False})
     e = portfolio_engine
+    last = e.state.last_rebalance_ms
+    next_ms = (last // 86_400_000 + e.config.rebalance_days) * 86_400_000 if last else None
     return ok({
         "running": running,
         "halted": e.state.halted,
         "equity": round(e.state.equity, 2),
+        "cash": round(e.state.cash, 2),
+        "last_rebalance": datetime.utcfromtimestamp(last / 1000).isoformat() if last else None,
+        "next_rebalance": datetime.utcfromtimestamp(next_ms / 1000).isoformat() if next_ms else None,
         "total_pnl": round(e.total_pnl, 2),
         "daily_pnl": round(e.daily_pnl, 2),
         "peak_equity": round(e.state.peak_equity, 2),
@@ -1010,11 +1017,8 @@ async def _autostart():
     / AUTOSTART_AGENT / AUTOSTART_REGIME_ALERT. Each wrapped so one failure
     never blocks the API from coming up.
 
-    AUTOSTART_AGENT defaults to '1' (the AI agent is now the active paper
-    strategy) and AUTOSTART_PORTFOLIO defaults to '0' (the validated
-    cross-sectional engine stays intact and startable manually via
-    POST /api/portfolio/start, but is no longer auto-launched) — revert by
-    flipping these two env vars back, no code change needed."""
+    docker-compose.yml decides what runs (since 2026-12-01: portfolio ON, AI
+    agent paused); the code defaults below only apply outside compose."""
     global regime_alert_task, agent_alert_task, student_task
     if os.getenv("AUTOSTART_COLLECTOR", "1") != "0":
         try:

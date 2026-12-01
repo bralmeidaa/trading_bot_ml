@@ -380,10 +380,25 @@ O loop noturno refaz o replay quando o relatório passa de 7 dias.
 ### `GET /api/student` · `POST /api/student/run?mode=daily|weekly`
 Variantes (`rejected` / `shadow` / `retired`, com evidência pai × variante),
 lições (`active` / `retired`) e o resumo das últimas execuções. `weekly`
-chama o LLM e valida as hipóteses no segmento de teste do replay (pode levar
-dezenas de minutos); `daily` aposenta variantes/lições sem suporte e
+chama o LLM e valida as hipóteses num replay de `STUDENT_VALIDATE_DAYS` (365)
+dias, julgando só os trades fora do segmento de treino que o LLM viu (pode
+levar dezenas de minutos); `daily` aposenta variantes/lições sem suporte e
 recalcula o torneio. Agendado: `STUDENT_HOUR_UTC` (03), semanal no domingo.
 `last_daily`/`last_weekly` ficam em `STUDENT_STATE_PATH` e sobrevivem a deploys.
+
+## Portfolio (cross-sectional diário, paper)
+
+### `POST /api/portfolio/start` · `POST /api/portfolio/stop` · `GET /api/portfolio`
+Motor de carteira market-neutral (long top-3 / short bottom-3, rebalance a cada
+12 datas UTC, filtro de regime BTC, exposure 0,35). Autostart com
+`AUTOSTART_PORTFOLIO=1`. Contabilidade de conta real: unidades + caixa, preço
+ausente mantém o último conhecido, decisões só com barras diárias fechadas.
+O estado inteiro (unidades, caixa, pico, último rebalance) fica em
+`PORTFOLIO_STATE_PATH` e é restaurado no start — deploy não zera a conta nem
+re-opera a carteira. `GET` devolve `equity`, `cash`, `positions` (peso atual,
+peso-alvo, unidades, preço), `last_rebalance`, `next_rebalance`, `halted`,
+`equity_curve` e `config`. `start` devolve `restored: true` quando retomou
+uma conta salva.
 
 ---
 
