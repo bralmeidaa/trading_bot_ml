@@ -406,9 +406,11 @@ class TestStudent:
         assert sorted(statuses.values()).count("duplicate") == 1
         assert sorted(statuses.values()).count("invalid") == 1
 
-        # the dossier came from the TRAIN segment; validation ran on the later TEST segment
+        # the dossier came from the TRAIN segment; validation replayed a full year
+        # ending now (the training segment's trades are excluded from the verdict)
         (train_names, a, b), (test_names, c, d) = calls
-        assert b == c and a < b < d and "vwap_reversion~v1" in test_names
+        assert d == out["window"]["test"][1] and d - c == 365 * 86_400_000
+        assert c < a < b < d and "vwap_reversion~v1" in test_names
         dossier = json.loads(llm.messages[1]["content"])
         assert "vwap_reversion" in dossier["replay_training_segment"]["per_hunter"]
         assert "vwap_reversion~v1" not in json.dumps(dossier["replay_training_segment"])
@@ -417,6 +419,34 @@ class TestStudent:
         assert [v["status"] for v in var_repo.list()] == ["shadow", "rejected"]
         assert "vwap_reversion~v1" in [h.name for h in eng.hunters]      # applied, with zero capital
         assert eng.allocation["vwap_reversion~v1"]["risk_scale"] == 0.0
+
+    def test_validation_ignores_the_segment_the_llm_saw(self, repos):
+        """A variant that only shines inside the dossier's training window
+        (which the LLM looked at) must not pass on that evidence."""
+        shadow_repo, var_repo, les_repo = repos
+        day = 86_400_000
+        end = int(NOW_S * 1000) // day * day
+        train_lo, train_hi = end - 120 * day, end - 40 * day
+
+        def replay(hunters, start, stop):
+            out = []
+            for h in hunters:
+                if h.name.endswith("~v1"):     # +1R in the training window, -0.2R everywhere else
+                    out += [{"hunter": h.name, "bar_ts": train_lo + i * 3_600_000, "r": 1.0, "direction": 1,
+                             "exit_reason": "x", "context": {"hour": 14}} for i in range(60)]
+                    out += [{"hunter": h.name, "bar_ts": start + i * 3_600_000, "r": r, "direction": 1,
+                             "exit_reason": "x", "context": {"hour": 14}} for i, r in enumerate(BAD)]
+                else:
+                    out += [{"hunter": h.name, "bar_ts": start + i * 3_600_000, "r": r, "direction": 1,
+                             "exit_reason": "x", "context": {"hour": 14}} for i, r in enumerate(BAD)]
+            return out
+
+        llm = student_llm([{"parent": "vwap_reversion", "params": {"stretch_atr": 3.0}, "rationale": "x"}])
+        st = Student(llm, shadow_repo, var_repo, les_repo, replay_fn=replay, now_fn=lambda: NOW_S)
+        out = st.weekly()
+        hyp = [h for h in out["hypotheses"] if h.get("id") == "vwap_reversion~v1"][0]
+        assert hyp["status"] == "rejected" and "not positive" in hyp["reason"]
+        assert out["window"]["validate"] == [end - 365 * day, end]
 
     def test_lessons_need_shadow_evidence(self, repos):
         shadow_repo, var_repo, les_repo = repos

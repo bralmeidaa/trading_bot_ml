@@ -6,10 +6,13 @@ Weekly (full) cycle:
   1. replay the seeded hunters on the TRAINING segment (older history);
   2. build a bucketed dossier: training replay + live shadow ledger;
   3. one LLM call → up to 5 hypotheses (variant specs) and lessons;
-  4. every hypothesis is replayed on the TEST segment (the most recent
-     `test_days`, never shown in the dossier) next to its parent. It passes
-     only with n ≥ 30, mean R > 0, beating the parent by a margin, positive
-     in all-but-one fold and P(edge > 0) high enough. Passed → status
+  4. every hypothesis is replayed over the last `validate_days` (a year)
+     next to its parent, and judged ONLY on the trades the LLM never saw —
+     everything except the training segment of the dossier. It passes only
+     with n ≥ 30, mean R > 0, beating the parent by a margin, positive in
+     all-but-one fold and P(edge > 0) high enough. (Until 2026-12 the test was
+     just the last 40 days: PDFB~v1 and NY~v1 passed it and then lost over
+     the full year — a 40-day window is one regime.) Passed → status
      "shadow": it joins the tournament with ZERO capital; the allocator gives
      it capital only after 30 forward judge-approved shadow trades say so;
   5. lessons are checked against the shadow ledger (n ≥ 30, posterior
@@ -113,6 +116,7 @@ PROPOSALS_SCHEMA = {
 class StudentConfig:
     replay_days: int = 120
     test_days: int = 40
+    validate_days: int = 365            # out-of-sample check spans a year, not one regime
     max_hypotheses: int = 5
     max_active_variants: int = 6
     min_trades: int = 30
@@ -333,11 +337,14 @@ class Student:
         if candidates:
             variants = [build_variant({"id": vid, **spec}) for vid, _, spec in candidates]
             involved = sorted({spec["parent"] for _, _, spec in candidates})
-            test = self.replay_fn([BASE_HUNTERS[p]() for p in involved] + variants, split, end)
+            vstart = min(start, end - cfg.validate_days * DAY_MS)
+            test = self.replay_fn([BASE_HUNTERS[p]() for p in involved] + variants, vstart, end)
             by: Dict[str, List[dict]] = {}
             for t in test:
-                by.setdefault(t["hunter"], []).append(t)
-            days = (end - split) / DAY_MS
+                if not (start <= t["bar_ts"] < split):      # the dossier's training segment is excluded
+                    by.setdefault(t["hunter"], []).append(t)
+            out["window"]["validate"] = [vstart, end]
+            days = (end - vstart - (split - start)) / DAY_MS
             results = []
             for vid, h, spec in candidates:
                 ok, reason, ev = evaluate(by.get(vid, []), by.get(spec["parent"], []), days, cfg)

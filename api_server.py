@@ -486,11 +486,12 @@ def _get_student():
         from backend.persistence.database import init_db
         from backend.persistence.repository import (LessonRepository, ShadowTradeRepository,
                                                     StrategyVariantRepository)
-        from backend.student.student import Student
+        from backend.student.student import Student, StudentConfig
         init_db()
+        scfg = StudentConfig(validate_days=int(os.getenv("STUDENT_VALIDATE_DAYS", "365")))
         student_service = Student(AgentLLMClient(llm_cfg), ShadowTradeRepository(),
                                   StrategyVariantRepository(), LessonRepository(),
-                                  engine=hunter_engine, notifier=email_notice,
+                                  engine=hunter_engine, notifier=email_notice, cfg=scfg,
                                   state_path=os.getenv("STUDENT_STATE_PATH",
                                                        os.path.join("data", "student_last.json")))
     return student_service
