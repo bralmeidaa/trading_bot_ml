@@ -3,7 +3,10 @@ services:
     image: bralmeida/trading-bot-ml:latest
     container_name: trading-bot-master
     ports:
-      - "12000:12000"
+      # localhost only: the host nginx is the single public entry (TLS + the
+      # password on writes). Docker-published ports bypass ufw, and 0.0.0.0
+      # left the API open on :12000 with no auth at all (2026-12-07).
+      - "127.0.0.1:12000:12000"
     environment:
       - PYTHONPATH=/app
       - PYTHONUNBUFFERED=1

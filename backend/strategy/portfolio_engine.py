@@ -270,6 +270,9 @@ class CrossSectionalPortfolioEngine:
                     f"({'PAPER' if self.config.paper_trading else 'LIVE'}, "
                     f"{len(self.config.universe)} symbols, rebalance every "
                     f"{self.config.rebalance_days} days)")
+        if self.state.halted:
+            logger.critical("🛑 Portfolio kill-switch is latched in the saved state — not trading. "
+                            f"Reset 'halted' in {self.state_path} to resume.")
         try:
             while not self.state.halted:
                 await self._cycle()

@@ -190,7 +190,9 @@ docker-compose logs -f
 
 ### 🔒 Medidas de Proteção
 - **Paper Trading**: Padrão para testes seguros
-- **Firewall**: Acesso restrito por IP
+- **API**: leitura aberta; toda escrita (start/stop/config) e `/docs` exigem senha
+  no nginx; o container só escuta em `127.0.0.1` (ver `docs/API_REFERENCE.md`)
+- **Firewall**: ufw libera só SSH (22022), 80 e 443
 - **Criptografia**: Dados sensíveis protegidos
 - **Backups**: Automáticos e criptografados
 - **Monitoramento**: 24/7 com alertas

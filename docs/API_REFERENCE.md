@@ -58,8 +58,17 @@ executadas via `asyncio.to_thread()` para **não travar** o servidor HTTP.
 
 ## Autenticação
 
-Atualmente **nenhuma** — a API é aberta atrás do nginx. Quando autenticação for adicionada,
-será via header `Authorization: Bearer <token>` (planejado, ainda não implementado).
+Feita no nginx do host (`/etc/nginx/conf.d/trading-bot.conf`), desde 2026-12-07:
+
+- **Leitura (`GET`) é aberta** — o dashboard só lê.
+- **Qualquer escrita (`POST`/`PUT`/`DELETE`) exige HTTP Basic** (usuário `admin`,
+  senha em `/etc/nginx/.htpasswd-trading`). O navegador pede a senha no primeiro
+  botão de start/stop. A própria VM (pipeline de deploy) é isenta por IP.
+- `/docs`, `/redoc` e `/openapi.json` também exigem a senha.
+- O container publica a porta só em `127.0.0.1:12000`; o nginx é a única entrada.
+
+Motivo: um scanner da internet lia `/openapi.json` e chamava todos os endpoints,
+inclusive os de stop (desligou tudo em 01/12 e 05/12/2026).
 
 ---
 

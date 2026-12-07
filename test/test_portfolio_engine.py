@@ -172,6 +172,43 @@ class TestPersistence:
         fresh.mark_to_market({"C6": 120, "C0": 100})
         assert fresh.state.equity == pytest.approx(1100.0)
 
+    def test_manual_stop_does_not_latch_halt(self, tmp_path, monkeypatch):
+        """Regression (2026-12-07): POST /api/portfolio/stop set halted=True and
+        the engine's cancel handler saved it, so every later start — including
+        a redeploy — restored a dead engine."""
+        import asyncio
+        import api_server
+        eng = _engine(cost_per_side=0.0)
+        eng.state_path = str(tmp_path / "portfolio_state.json")
+        eng.config.mark_interval_sec = 0.01
+
+        async def no_io_cycle():
+            pass
+        eng._cycle = no_io_cycle
+
+        async def scenario():
+            task = asyncio.create_task(eng.start())
+            await asyncio.sleep(0.05)
+            monkeypatch.setattr(api_server, "portfolio_engine", eng)
+            monkeypatch.setattr(api_server, "portfolio_task", task)
+            await api_server.stop_portfolio()
+            await task
+        asyncio.run(scenario())
+
+        fresh = _engine()
+        fresh.state_path = eng.state_path
+        assert fresh.restore()
+        assert not fresh.state.halted
+
+    def test_kill_switch_latch_survives_restart(self, tmp_path):
+        eng = _engine()
+        eng.state_path = str(tmp_path / "portfolio_state.json")
+        eng.state.halted = True
+        eng.save_state()
+        fresh = _engine()
+        fresh.state_path = eng.state_path
+        assert fresh.restore() and fresh.state.halted
+
     def test_corrupt_state_starts_fresh(self, tmp_path):
         path = tmp_path / "portfolio_state.json"
         path.write_text("{not json")

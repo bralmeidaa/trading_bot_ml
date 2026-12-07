@@ -292,8 +292,9 @@ async def stop_portfolio():
     global portfolio_task, portfolio_engine
     if not portfolio_task or portfolio_task.done():
         raise HTTPException(400, "Portfolio engine not running")
-    if portfolio_engine:
-        portfolio_engine.state.halted = True
+    # Cancel only. Setting state.halted here used to be persisted by the
+    # engine's cancel handler, so every later start — including a redeploy —
+    # restored a dead engine (2026-12-07). `halted` is the kill-switch latch.
     portfolio_task.cancel()
     return ok({"message": "Portfolio engine stopped"})
 
