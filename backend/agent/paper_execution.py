@@ -228,7 +228,7 @@ class PaperBroker:
                 self.open_trades[symbol] = trade
                 action = "opened"
             self._persist(trade)
-        logger.info(f"🤖 AI agent {action} {side} {symbol} ${notional_usd:.2f} @ ${entry_price:.4f} "
+        logger.info(f"🤖 [{self.bot_id}] {action} {side} {symbol} ${notional_usd:.2f} @ ${entry_price:.4f} "
                     f"(stop {trade.stop_loss:.4f} / target {trade.take_profit:.4f}) — "
                     f"{rationale[:120] if rationale else ''}")
         return trade
@@ -258,7 +258,7 @@ class PaperBroker:
             if reason == "stop":
                 self.last_stop_at[symbol] = time.time()
             self._persist(trade)
-        logger.info(f"🤖 AI agent closed {symbol}: pnl=${trade.pnl:+.2f} "
+        logger.info(f"🤖 [{self.bot_id}] closed {symbol}: pnl=${trade.pnl:+.2f} "
                     f"({trade.pnl_pct:+.2%}) reason={reason}")
         return trade
 

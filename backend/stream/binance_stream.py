@@ -129,9 +129,13 @@ class BinanceStream:
                 out[s] = p
         return out
 
+    # Readers run in worker threads (asyncio.to_thread: the agent's event
+    # detection, the hunters' scan) while the event loop appends. Iterating a
+    # deque in Python then raises "deque mutated during iteration"; list(deque)
+    # copies it in one C call under the GIL, so it can't interleave an append.
     def closes(self, symbol: str) -> List[float]:
         """Closed 1m bar closes, oldest first."""
-        return [b["c"] for b in self.klines.get(symbol, ())]
+        return [b["c"] for b in list(self.klines.get(symbol, ()))]
 
     def liquidation_buckets(self, symbol: str, bucket_sec: int, n: int,
                             now: Optional[float] = None, side: Optional[str] = None) -> List[float]:
@@ -141,7 +145,7 @@ class BinanceStream:
         now = time.time() if now is None else now
         sums = [0.0] * n
         start = now - bucket_sec * n
-        for ev in self.liquidations:
+        for ev in list(self.liquidations):
             if ev["symbol"] != symbol or ev["ts"] < start:
                 continue
             if side is not None and ev["side"] != side:

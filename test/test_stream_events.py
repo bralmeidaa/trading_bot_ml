@@ -21,6 +21,37 @@ def _liq(sym="BTCUSDT", side="SELL", price=100.0, qty=10.0):
     return {"e": "forceOrder", "o": {"s": sym, "S": side, "ap": str(price), "z": str(qty)}}
 
 
+class TestReadersVsWriterThread:
+    def test_reading_while_the_loop_appends_never_raises(self):
+        """Regression (2026-12-08): closes()/liquidation_buckets() are called
+        from worker threads while the event loop appends; iterating the live
+        deque raised "deque mutated during iteration" (31x in 30h in prod)."""
+        import threading
+        import time
+        s = BinanceStream(["BTC/USDT"])
+        now = time.time()
+        for i in range(20_000):
+            s.liquidations.append({"symbol": "BTC/USDT", "side": "SELL", "usd": 1.0, "ts": now})
+            s.klines["BTC/USDT"].append({"t": i, "c": 100.0})
+        stop = threading.Event()
+
+        def writer():
+            while not stop.is_set():
+                s.liquidations.append({"symbol": "BTC/USDT", "side": "SELL", "usd": 1.0, "ts": now})
+                s.liquidations.popleft()
+                s.klines["BTC/USDT"].append({"t": 0, "c": 100.0})
+
+        t = threading.Thread(target=writer, daemon=True)
+        t.start()
+        try:
+            for _ in range(40):
+                s.liquidation_buckets("BTC/USDT", 300, 25, now=now + 1)
+                s.closes("BTC/USDT")
+        finally:
+            stop.set()
+            t.join()
+
+
 class TestStreamHandlers:
     def test_kline_updates_price_and_closed_bars(self):
         s = BinanceStream(["BTC/USDT"])
